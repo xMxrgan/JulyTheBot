@@ -47,8 +47,14 @@ const IMMICH_URL = process.env.IMMICH_URL?.replace(/\/+$/, "");
 const IMMICH_API_KEY = process.env.IMMICH_API_KEY;
 const IMMICH_LIBRARY_ID = process.env.IMMICH_LIBRARY_ID;
 
-const LIBRARY_LABEL = "🏔️ Library";
-const CINEMA_LABEL = "🎬 Cinema";
+// Le label devono essere IDENTICHE a quelle in utils.
+// `satisfies Directory["label"]`: se in utils `Directories` è dichiarato `as const`,
+// l'editor/tsc ti segnala subito una label sbagliata (es. emoji diversa).
+// Senza `as const` la label è solo `string` e il controllo non fa nulla (ma compila).
+// ⚠️ Bun NON fa type-check a runtime: l'errore lo vedi solo nell'editor o con `tsc`.
+const LIBRARY_LABEL = "🏔️ Library" satisfies Directory["label"];
+const CINEMA_LABEL = "🎬 Cinema" satisfies Directory["label"];
+const LESSONS_LABEL = "🎓 Lessons" satisfies Directory["label"]; // ⚠️ metti la TUA label
 
 const PERSONAL_LABELS = new Set<string>([
   LIBRARY_LABEL,
@@ -174,31 +180,160 @@ const PHOTO_EXTENSIONS = new Set([
   ".arw",
 ]);
 
-function isImageOrVideo(file: IncomingFile): boolean {
-  const mime = file.mimeType ?? "";
-  return mime.startsWith("image/") || mime.startsWith("video/");
+// ─── Indizi per lo smistamento ───────────────────────────────────────────
+
+// Video che un telefono/fotocamera produce davvero.
+// .mkv NON c'è: nessun iPhone lo crea, quindi un .mkv non può andare in Library.
+const CAMERA_VIDEO_EXTENSIONS = new Set([".mov", ".mp4", ".m4v", ".3gp"]);
+
+// "Firma" dei rilasci di film e serie: risoluzione, sorgente, codec.
+// Va testata sul nome "pulito" (vedi wordsOf), per questo "blu ?ray", "web ?dl", "h ?264".
+const RELEASE_PATTERN =
+  /\b(2160p|1080p|720p|480p|4k|blu ?ray|bdrip|brrip|remux|web ?dl|web ?rip|hdtv|dvdrip|x26[45]|h ?26[45]|hevc|xvid)\b/i;
+
+// Anno tra parentesi, stile Jellyfin/mnamer: "Inception (2010).mkv"
+const YEAR_IN_PARENS = /\((19|20)\d{2}\)/;
+
+/**
+ * Trasforma il nome in parole separate da spazi, senza estensione.
+ * "The.Matrix.1999.1080p_BluRay-x265.mkv" → "The Matrix 1999 1080p BluRay x265"
+ * Serve perché per le regex "_" è una lettera: \b non vede il confine in "_1080p_".
+ */
+function wordsOf(fileName: string): string {
+  return parse(fileName).name.replace(/[._-]+/g, " ");
 }
 
-function candidatesFor(file: IncomingFile): Directory[] {
+/**
+ * Library ha senso solo per immagini e per video in formati da telefono/fotocamera.
+ * (Prima bastava un qualsiasi "video/*": così anche gli .mkv, che Telegram manda
+ * come "video/x-matroska", finivano tra i candidati e il bot chiedeva Library o Cinema.)
+ */
+function couldGoInLibrary(file: IncomingFile, ext: string): boolean {
+  const mime = file.mimeType ?? "";
+  if (mime.startsWith("image/")) return true; // screenshot .png, .webp…
+  return mime.startsWith("video/") && CAMERA_VIDEO_EXTENSIONS.has(ext);
+}
+
+// ─── Modalità Lezioni (bottone a tempo) ──────────────────────────────────
+// Il comando /lezioni mostra un bottone: per i prossimi 30 minuti TUTTO quello
+// che la cartella Lezioni accetta (le sue estensioni in utils) va in Lezioni.
+// Il resto del tempo gli .mkv vanno in Cinema senza chiedere.
+
+const LESSONS_MODE_MINUTES = 30;
+
+// userId → fino a quando la modalità è attiva (timestamp in millisecondi).
+// Ogni utente ha la sua: se la attivi tu, i file degli altri non cambiano strada.
+// Sta solo in memoria: se il container si riavvia la modalità si spegne,
+// e per una finestra di 30 minuti va benissimo così.
+const lessonsModeUntil = new Map<number, number>();
+
+/** La modalità lezioni è attiva adesso per questo utente? */
+function isLessonsMode(userId: number | undefined): boolean {
+  if (userId === undefined) return false;
+  const until = lessonsModeUntil.get(userId);
+  if (until === undefined) return false;
+  if (Date.now() < until) return true;
+  lessonsModeUntil.delete(userId); // scaduta: facciamo pulizia
+  return false;
+}
+
+/** "15:42" in ora italiana (nel container Docker il fuso di default può essere UTC). */
+function formatTime(timestamp: number): string {
+  return new Date(timestamp).toLocaleTimeString("it-IT", {
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: "Europe/Rome",
+  });
+}
+
+/** Testo e bottoni del pannello /lezioni, in base allo stato attuale. */
+function lessonsPanel(userId: number): {
+  text: string;
+  keyboard: InlineKeyboard;
+} {
+  if (isLessonsMode(userId)) {
+    const until = lessonsModeUntil.get(userId) ?? Date.now();
+    return {
+      text: `🎓 Modalità lezioni ATTIVA fino alle ${formatTime(until)}\nI file che Lezioni accetta (es. .mkv) vanno in ${LESSONS_LABEL}.`,
+      keyboard: new InlineKeyboard()
+        .text(`➕ Altri ${LESSONS_MODE_MINUTES} min`, "lessons:on")
+        .text("⏹️ Spegni", "lessons:off"),
+    };
+  }
+  return {
+    text: `🎬 Modalità lezioni spenta: gli .mkv vanno in ${CINEMA_LABEL}.`,
+    keyboard: new InlineKeyboard().text(
+      `🎓 Attiva per ${LESSONS_MODE_MINUTES} min`,
+      "lessons:on",
+    ),
+  };
+}
+
+// ─── Scelta della cartella ───────────────────────────────────────────────
+
+/**
+ * Decide in quali cartelle può andare il file.
+ * - 1 cartella   → si salva subito, senza chiedere.
+ * - più cartelle → il bot ti chiede con i bottoni.
+ * L'ordine dei controlli conta: ogni passo vince su quelli dopo.
+ */
+function candidatesFor(
+  file: IncomingFile,
+  senderId: number | undefined,
+): Directory[] {
   const ext = extname(file.name).toLowerCase();
   const library = Directories.find((r) => r.label === LIBRARY_LABEL);
   const cinema = Directories.find((r) => r.label === CINEMA_LABEL);
+  const lessons = Directories.find((r) => r.label === LESSONS_LABEL);
 
+  // 0. Modalità lezioni attiva → Lezioni, per ogni file che Lezioni accetta.
+  //    Viene prima di tutto: anche un IMG_1234.MOV registrato a lezione va lì,
+  //    SE .mov è tra le estensioni di Lezioni in utils. Sono quelle a decidere.
+  if (
+    lessons &&
+    isLessonsMode(senderId) &&
+    lessons.extension.some((e) => e === ext)
+  )
+    return [lessons];
+
+  // 1. Foto → sempre Library
   if (library && (file.kind === "photo" || PHOTO_EXTENSIONS.has(ext)))
     return [library];
 
+  // 2. Cartelle che accettano questa estensione
   const matches = Directories.filter((r) => r.extension.some((e) => e === ext));
 
-  if (library && isImageOrVideo(file) && !matches.includes(library))
+  // 3. Library entra tra i candidati solo se il file può venire da un telefono
+  if (library && couldGoInLibrary(file, ext) && !matches.includes(library))
     matches.push(library);
 
   if (matches.length === 0) return [...Directories];
   if (matches.length === 1) return matches;
 
+  // 4. Nome da fotocamera (IMG_1234.MOV, VID-…) → Library
   if (library && matches.includes(library) && CAMERA_PATTERN.test(file.name))
     return [library];
-  if (cinema && matches.includes(cinema) && EPISODE_PATTERN.test(file.name))
+
+  // 5. Nome da film/serie (S01E02, 1080p, BluRay, (2010)…) → Cinema
+  const words = wordsOf(file.name);
+  const looksLikeRelease =
+    EPISODE_PATTERN.test(words) ||
+    RELEASE_PATTERN.test(words) ||
+    YEAR_IN_PARENS.test(file.name);
+  if (cinema && matches.includes(cinema) && looksLikeRelease) return [cinema];
+
+  // 6. Restano solo Cinema e Lezioni (il caso tipico del .mkv) → Cinema, senza chiedere.
+  //    Le lezioni le mandi con la modalità lezioni attiva (passo 0).
+  if (
+    cinema &&
+    lessons &&
+    matches.length === 2 &&
+    matches.includes(cinema) &&
+    matches.includes(lessons)
+  )
     return [cinema];
+
+  // 7. Davvero ambiguo (es. un .mp4 senza nessun indizio): chiedi
   return matches;
 }
 
@@ -790,6 +925,44 @@ upload.command("topics", async (ctx, next) => {
   }
 });
 
+// /lezioni: pannello con il bottone della modalità lezioni (30 min)
+upload.command("lezioni", async (ctx, next) => {
+  const userId = ctx.from?.id;
+  if (userId === undefined || !isAllowed(userId)) return next();
+
+  const { text, keyboard } = lessonsPanel(userId);
+  await ctx.reply(text, { reply_markup: keyboard });
+});
+
+// Bottoni del pannello: "lessons:on" attiva (o allunga), "lessons:off" spegne
+upload.callbackQuery(/^lessons:(on|off)$/, async (ctx) => {
+  const userId = ctx.from.id;
+  if (!isAllowed(userId)) {
+    await ctx.answerCallbackQuery();
+    return;
+  }
+
+  const turnOn = ctx.match[1] === "on";
+  if (turnOn) {
+    // Se è già attiva allunga dalla scadenza attuale, altrimenti parte da adesso.
+    // (Una scadenza vecchia è nel passato, quindi Math.max sceglie "adesso".)
+    const start = Math.max(Date.now(), lessonsModeUntil.get(userId) ?? 0);
+    lessonsModeUntil.set(userId, start + LESSONS_MODE_MINUTES * 60_000);
+  } else {
+    lessonsModeUntil.delete(userId);
+  }
+
+  await ctx.answerCallbackQuery({
+    text: turnOn ? "🎓 Modalità lezioni attiva" : "🎬 Si torna a Cinema",
+  });
+
+  // Aggiorna lo stesso messaggio con lo stato nuovo (niente messaggi in più)
+  const { text, keyboard } = lessonsPanel(userId);
+  await ctx
+    .editMessageText(text, { reply_markup: keyboard })
+    .catch(() => undefined);
+});
+
 upload
   .chatType("private")
   .on(
@@ -800,7 +973,8 @@ upload
       const file = extractFile(ctx.msg);
       if (!file) return next();
 
-      const candidates = candidatesFor(file);
+      // Serve sapere chi manda il file: la modalità lezioni è per utente.
+      const candidates = candidatesFor(file, ctx.from.id);
       const [only] = candidates;
       if (!only) return next();
 
