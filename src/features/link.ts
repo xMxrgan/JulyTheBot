@@ -103,12 +103,12 @@ const SANDBOX_USER = "july-dl";
 const RUNNING_AS_ROOT = process.getuid?.() === 0;
 const REQUIRE_SANDBOX = true;
 
-const MAX_ITEMS = 10;
+const MAX_ITEMS = 250;
 const MAX_FILE_MB = 1990;
 const MAX_JOB_MB = 4000;
 const MAX_PHOTO_MB = 10;
 const MIN_FREE_GB = 10;
-const MAX_QUEUE = 5;
+const MAX_QUEUE = 100;
 const JOB_TIMEOUT_MS = 20 * 60_000;
 const MAX_REDIRECTS = 5;
 const MB = 1024 * 1024;
@@ -380,7 +380,7 @@ async function setReaction(
   status: "done" | "failed",
 ) {
   const emojis: ReactionTypeEmoji["emoji"][] =
-    status === "done" ? ["☑️", "👍"] : ["👎"];
+    status === "done" ? ["👍"] : ["👎"];
   for (const emoji of emojis) {
     try {
       await api.setMessageReaction(chatId, messageId, [

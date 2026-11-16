@@ -180,6 +180,7 @@ const PHOTO_EXTENSIONS = new Set([
   ".arw",
 ]);
 
+
 // ─── Indizi per lo smistamento ───────────────────────────────────────────
 
 // Video che un telefono/fotocamera produce davvero.
@@ -700,6 +701,28 @@ async function scanImmich(
   }
 }
 
+// ─── Coda degli upload ───────────────────────────────────────────────────
+// grammY gestisce gli aggiornamenti UNO ALLA VOLTA. Se il gestore aspetta la fine
+// di un upload grosso (la Bot API scarica tutto il file, poi lo spostiamo), tutto il
+// resto resta fermo: bottoni, comandi, altri file. Un tap su "🎓 Attiva" arrivava
+// in ritardo e i file mandati prima venivano smistati con la modalità ancora spenta.
+// Per questo gli upload vanno in coda e girano in background, uno dopo l'altro
+// (uno alla volta, così il Pi non si sovraccarica).
+// La cartella invece si decide SUBITO, quando arriva il file (vedi l'handler).
+
+let uploadQueue: Promise<void> = Promise.resolve();
+
+function enqueueUpload(work: () => Promise<void>): void {
+  uploadQueue = uploadQueue
+    .then(work)
+    .catch((error) => console.error("[upload]", error));
+}
+
+/** Per lo spegnimento gentile: aspetta che gli upload in coda finiscano. */
+export function waitForUploads(): Promise<void> {
+  return uploadQueue;
+}
+
 // ─── La pipeline ─────────────────────────────────────────────────────────
 
 const inProgress = new Set<string>();
@@ -952,9 +975,13 @@ upload.callbackQuery(/^lessons:(on|off)$/, async (ctx) => {
     lessonsModeUntil.delete(userId);
   }
 
-  await ctx.answerCallbackQuery({
-    text: turnOn ? "🎓 Modalità lezioni attiva" : "🎬 Si torna a Cinema",
-  });
+  // Se il tap arriva tardi Telegram rifiuta la risposta ("query is too old"):
+  // la modalità è già cambiata, quindi ignoriamo l'errore e aggiorniamo il pannello.
+  await ctx
+    .answerCallbackQuery({
+      text: turnOn ? "🎓 Modalità lezioni attiva" : "🎬 Si torna a Cinema",
+    })
+    .catch(() => undefined);
 
   // Aggiorna lo stesso messaggio con lo stato nuovo (niente messaggi in più)
   const { text, keyboard } = lessonsPanel(userId);
@@ -979,7 +1006,10 @@ upload
       if (!only) return next();
 
       if (candidates.length === 1) {
-        await processUpload(ctx.api, ctx.msg, only);
+        // La cartella è già decisa (adesso, con lo stato attuale della modalità lezioni):
+        // l'upload va in coda e il gestore finisce subito, così il bot resta reattivo.
+        const msg = ctx.msg;
+        enqueueUpload(() => processUpload(ctx.api, msg, only));
       } else {
         await askDirectory(ctx.api, ctx.msg, file, candidates);
       }
@@ -1016,7 +1046,7 @@ upload.callbackQuery(/^up:(\d+)$/, async (ctx) => {
 
   await ctx.answerCallbackQuery({ text: `Salvo in ${directory.label}` });
   await ctx.deleteMessage().catch(() => undefined);
-  await processUpload(ctx.api, original, directory);
+  enqueueUpload(() => processUpload(ctx.api, original, directory));
 });
 
 // Bottone per retrodatare un'immagine scaricata da internet già salvata in Library

@@ -47,10 +47,9 @@ export const Directories = [
   },
 ] as const;
 
-export const checkAuthorization = (telegramId: bigint)=> {
-
-  return 
-} satisfies
+export const checkAuthorization = (telegramId: bigint) => {
+  return;
+};
 
 export const saveUser = async (ctx: any) => {
   if (!ctx.from) return;
