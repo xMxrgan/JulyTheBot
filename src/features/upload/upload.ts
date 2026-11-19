@@ -849,13 +849,21 @@ async function processUpload(
     }
 
     // 6. Copia nel gruppo archivio SOLO se il file l'hai mandato tu (ME).
+    //    Se la copia non riesce, il file è già al suo posto: non facciamo
+    //    fallire tutto l'upload, avvisiamo e basta.
     if (ARCHIVE_GROUP_ID !== undefined && senderId === ME) {
       const groupId = ARCHIVE_GROUP_ID;
-      await inTopic(api, groupId, directory, (threadId) =>
-        api.copyMessage(groupId, chatId, msg.message_id, {
-          message_thread_id: threadId,
-        }),
-      );
+      try {
+        await inTopic(api, groupId, directory, (threadId) =>
+          api.copyMessage(groupId, chatId, msg.message_id, {
+            message_thread_id: threadId,
+          }),
+        );
+      } catch (error) {
+        console.warn(
+          `[upload] copia nel gruppo archivio non riuscita: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
 
     // 7. Spunta ☑️ sul file
