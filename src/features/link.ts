@@ -1,17 +1,34 @@
 /**
- * link.ts: mandi un link a July e lui ti rimanda la foto o il video. Tutto in un file.
+ * link.ts: you send July a link and it sends you back the photo or video. All in one file.
  *
- * Novità per Instagram e X (Twitter):
- * 1. X / Twitter (post foto, caroselli, video, GIF):
- *    usa prima l'API di FxTwitter (`api.fxtwitter.com`) che estrae direttamente
- *    i media originali da `pbs.twimg.com` e `video.twimg.com` senza bisogno di cookie/login,
- *    con fallback automatico a yt-dlp / gallery-dl.
- * 2. Instagram (Reel, video, post singoli e caroselli):
- *    - risolve i link `/share/...` di Instagram
- *    - prova prima yt-dlp (ottimo per Reel e video), poi gallery-dl, e infine
- *      l'endpoint pubblico `/embed/captioned/` per estrarre foto e video anche senza login
- *    - se sul Pi metti `/mnt/storage/apps/july/cookies.txt` (opzionale), lo copia
- *      automaticamente nella sandbox per scaricare anche post/storie sotto login.
+ * The journey of a link:
+ *   1. the handler (link.on) spots a link in a message from an allowed person or group
+ *   2. openJob posts a "⏳ In coda" status message; enqueue puts the job in a queue
+ *      (one download at a time, so the Pi isn't overloaded)
+ *   3. processJob runs it: check the link → download → verify the files → send them
+ *      back → copy them into the archive group → delete the temporary folder
+ *
+ * Security comes in "layers" (strati), because a link is something a stranger
+ * controls, and it runs programs on your Pi:
+ *   layer 1: only allowed people and groups (canUseLinks)
+ *   layer 2: the link must be a normal https address on a real public domain (parseLink, assertSafeShape)
+ *   layer 3: the domain must not point to your home network (assertPublicHost, isPublicIp)
+ *   layer 4: size, time and space limits (MAX_*, ensureFreeSpace, watchSize)
+ *   layer 5: downloaders run in a sandbox, as a powerless user (runSandboxed, bwrap, dropRoot)
+ *   layer 6: every downloaded file is checked to really be a photo/video (collect, inspectFile)
+ *   layer 7: redirects are followed by hand, re-checking each hop (safeFetch)
+ *
+ * Instagram and X (Twitter) have their own extractors:
+ * 1. X / Twitter (photo posts, carousels, videos, GIFs):
+ *    first uses the FxTwitter API (`api.fxtwitter.com`), which gives the original
+ *    media from `pbs.twimg.com` and `video.twimg.com` with no cookies/login,
+ *    then falls back automatically to yt-dlp / gallery-dl.
+ * 2. Instagram (Reels, videos, single posts and carousels):
+ *    - resolves Instagram's `/share/...` links
+ *    - tries yt-dlp first (great for Reels and videos), then gallery-dl, and finally
+ *      the public `/embed/captioned/` page to get photos and videos even without login
+ *    - if you put `/mnt/storage/apps/july/cookies.txt` on the Pi (optional), it's copied
+ *      automatically into the sandbox so posts/stories behind login work too.
  */
 
 import {
@@ -41,42 +58,49 @@ import { isIP } from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
 
+// execFile, but usable with await: runs a program directly (no shell in between) and waits for it.
 const execFileAsync = promisify(execFile);
 
 // ═══════════════════════════════════════════════════════════════════════════
-// IMPOSTAZIONI
+// SETTINGS
 // ═══════════════════════════════════════════════════════════════════════════
 
+// Your Telegram ID: from .env (MORGAN_ID), or this number if it's missing.
 const ME = Number(process.env.MORGAN_ID) || 120075267;
 
-/** Chi può usare i link in chat privata: tu + l'altro utente autorizzato. */
+/** Who can use links in a private chat: you + the other authorized users. */
+// ⚠️ 858705722858705722 looks like 858705722 pasted twice. It's also bigger than
+// the largest whole number JavaScript can store exactly (9007199254740991), so
+// it gets rounded. It can't match anyone: remove it.
 const ALLOWED_USER_IDS = [ME, 120075267, 858705722, 858705722858705722];
 
 /**
- * Gruppi in cui CHIUNQUE può mandare link a July.
- * In questi gruppi July fa SOLO i link: tutti gli altri messaggi vengono ignorati.
+ * Groups where ANYONE can send July links.
+ * In these groups July ONLY does links: every other message is ignored (see link.use below).
+ * Two numbers for the same group: the "-100…" form is how Telegram names supergroups.
  */
 const ALLOWED_GROUP_IDS = [-1001621094093, -1621094093];
 
-/** Nome del topic nel gruppo (e nel gruppo archivio). */
+/** Name of the topic in the group (and in the archive group). */
 const TOPIC_NAME = "🔗 Link";
 
-/** Copia i risultati anche nel topic 🔗 Link del gruppo archivio (solo per i tuoi link). */
+/** Also copy the results into the 🔗 Link topic of the archive group (only for your links). */
+// `|| undefined`: if ARCHIVE_GROUP_ID is missing, Number() gives NaN, and NaN || undefined = undefined.
 const COPY_TO_ARCHIVE = true;
 const ARCHIVE_GROUP_ID = Number(process.env.ARCHIVE_GROUP_ID) || undefined;
 
-/** Cartella temporanea sull'SSD: ogni link ha la sua sottocartella, cancellata alla fine. */
+/** Temporary folder on the SSD: each link gets its own subfolder, deleted at the end. */
 const WORK_DIR = process.env.JULY_LINK_DIR ?? "/mnt/storage/july-downloads";
 
 /**
- * File cookies.txt opzionale (formato Netscape) per Instagram/X/YouTube.
- * Se esiste sul Pi, viene copiato dentro la cartella temporanea della sandbox
- * così yt-dlp e gallery-dl possono leggerlo senza mai esporre /mnt o /home.
+ * Optional cookies.txt file (Netscape format) for Instagram/X/YouTube.
+ * If it exists on the Pi, it's copied inside the sandbox's temporary folder,
+ * so yt-dlp and gallery-dl can read it without ever seeing /mnt or /home.
  */
 const COOKIES_FILE =
   process.env.JULY_COOKIES_FILE ?? "/mnt/storage/apps/july/cookies.txt";
 
-/** Dove July ricorda gli ID dei topic 🔗 Link. */
+/** Where July remembers the IDs of the 🔗 Link topics (next to upload.ts's state file). */
 const TOPICS_FILE = path.join(
   path.dirname(
     process.env.JULY_STATE_FILE ?? "/mnt/storage/apps/july/upload-state.json",
@@ -84,7 +108,7 @@ const TOPICS_FILE = path.join(
   "link-topics.json",
 );
 
-/** Programmi usati, con il percorso completo. */
+/** The programs used, with their full path (never looked up via PATH, so nobody can swap them). */
 const BIN = {
   ytdlp: "/opt/july-dl/bin/yt-dlp",
   gallery: "/opt/july-dl/bin/gallery-dl",
@@ -99,10 +123,23 @@ const BIN = {
   chown: "/usr/bin/chown",
 };
 
+// The powerless Linux user the downloaders run as (layer 5).
+// RUNNING_AS_ROOT: is July itself running as root? Only root can switch to another user.
+// REQUIRE_SANDBOX: if the sandbox doesn't work, refuse to download instead of running unprotected.
 const SANDBOX_USER = "july-dl";
 const RUNNING_AS_ROOT = process.getuid?.() === 0;
 const REQUIRE_SANDBOX = true;
 
+// Limits (layer 4):
+//   MAX_ITEMS     — max files from one link (e.g. a carousel)
+//   MAX_FILE_MB   — max size of one file (Telegram's limit via the local Bot API is 2000 MB)
+//   MAX_JOB_MB    — max total size of one download
+//   MAX_PHOTO_MB  — above this a photo is sent as a file (Telegram's photo limit is 10 MB)
+//   MIN_FREE_GB   — refuse to download if the SSD has less free space than this
+//   MAX_QUEUE     — max links waiting in the queue
+//   JOB_TIMEOUT_MS — one download can take at most 20 minutes
+//   MAX_REDIRECTS — max "this page moved to…" hops to follow
+//   MB            — one megabyte in bytes, to convert sizes
 const MAX_ITEMS = 250;
 const MAX_FILE_MB = 1990;
 const MAX_JOB_MB = 4000;
@@ -114,9 +151,10 @@ const MAX_REDIRECTS = 5;
 const MB = 1024 * 1024;
 
 /**
- * Siti da cui si accettano PAGINE (post, reel, video…) e quale programma provare per primo.
- * Nota: Instagram e X sono ora su "ytdlp" come primo tool per i video, più gli estrattori
- * dedicati (FxTwitter e Instagram Embed) che gestiscono post foto, caroselli e video.
+ * Sites from which PAGES (posts, reels, videos…) are accepted, and which program to try first.
+ * Note: Instagram and X use "ytdlp" first for videos, plus the dedicated
+ * extractors (FxTwitter and Instagram Embed) that handle photo posts, carousels and videos.
+ * A site not in this list only works with direct links to a file (.jpg, .mp4, ...).
  */
 const PLATFORMS: { first: Tool; domains: string[] }[] = [
   {
@@ -157,6 +195,8 @@ const PLATFORMS: { first: Tool; domains: string[] }[] = [
   },
 ];
 
+// Domain endings that belong to private/local networks or are reserved (layer 2).
+// "ts.net" = Tailscale: your own devices. A link ending in one of these is refused.
 const BLOCKED_SUFFIXES = [
   "localhost",
   "local",
@@ -174,6 +214,10 @@ const BLOCKED_SUFFIXES = [
   "onion",
 ];
 
+// Private and reserved IPv4 ranges, as [first address, prefix bits] (layer 3).
+// ["192.168.0.0", 16] = every address starting with 192.168. (your home network).
+// A domain that resolves to any of these is refused: otherwise a stranger could
+// make July fetch pages from your router or your other services.
 const PRIVATE_V4: [string, number][] = [
   ["0.0.0.0", 8],
   ["10.0.0.0", 8],
@@ -192,6 +236,8 @@ const PRIVATE_V4: [string, number][] = [
   ["240.0.0.0", 4],
 ];
 
+// File types accepted from DIRECT links (by the server's Content-Type), and the
+// extension to save them with. Anything else (a .zip, a .exe...) is refused.
 const DIRECT_TYPES: Record<string, string> = {
   "image/jpeg": ".jpg",
   "image/jpg": ".jpg",
@@ -208,24 +254,32 @@ const DIRECT_TYPES: Record<string, string> = {
   "audio/ogg": ".ogg",
 };
 
+// Which extensions count as which kind of media.
 const PHOTO_EXT = [".jpg", ".jpeg", ".png", ".webp"];
 const GIF_EXT = [".gif"];
 const VIDEO_EXT = [".mp4", ".m4v", ".mov", ".webm", ".mkv"];
 const AUDIO_EXT = [".m4a", ".mp3", ".aac", ".ogg", ".opus"];
 const MEDIA_EXT = [...PHOTO_EXT, ...GIF_EXT, ...VIDEO_EXT, ...AUDIO_EXT];
 
+// The only file formats ffprobe/ffmpeg are allowed to open (layer 6): fewer formats
+// = fewer places for a malicious file to attack a bug in ffmpeg.
 const FORMAT_WHITELIST =
   "mov,matroska,image2,png_pipe,jpeg_pipe,webp_pipe,gif,mp3,aac,ogg";
 
+// Pretend to be Safari on an iPhone: some sites refuse or limit unknown programs.
 const USER_AGENT =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// TIPI
+// TYPES
 // ═══════════════════════════════════════════════════════════════════════════
 
+// The two downloader programs.
 type Tool = "ytdlp" | "gallery";
 
+// One downloaded file, already checked, with what Telegram needs to send it.
+// A "discriminated union": `kind` says which shape it is, and TypeScript then
+// knows which other fields exist (e.g. only videos have `duration` AND `width`).
 type Media =
   | { kind: "photo"; file: string }
   | { kind: "animation"; file: string; width: number; height: number }
@@ -245,8 +299,11 @@ type Media =
     }
   | { kind: "document"; file: string };
 
+// Only the media that can go in an album (photos and videos).
 type VisualMedia = Extract<Media, { kind: "photo" | "video" }>;
 
+// One link to process: where it came from, which status message to update,
+// which topic to answer in, the raw link text, and who asked (in groups).
 type Job = {
   chatId: number;
   senderId: number | undefined;
@@ -257,14 +314,19 @@ type Job = {
   requestedBy?: string;
 };
 
+// An error that means "refused on purpose" (bad link, too big, ...), as opposed to
+// "something broke". processJob shows 🚫 for these and ❌ for real errors.
 class Blocked extends Error {}
 
 // ═══════════════════════════════════════════════════════════════════════════
-// IL GESTORE DEI MESSAGGI
+// THE MESSAGE HANDLER
 // ═══════════════════════════════════════════════════════════════════════════
 
+// The Composer index.ts plugs in with bot.use(link).
 export const link = new Composer();
 
+// Runs on messages that contain a link (a plain URL, or text with a hidden link).
+// Takes the FIRST link only, checks who sent it, reacts 👀, and queues the job.
 link.on(
   ["message:entities:url", "message:entities:text_link"],
   async (ctx, next) => {
@@ -281,8 +343,8 @@ link.on(
       return;
     }
 
-    // Nella chat privata NON usiamo più i topic (come in upload.ts);
-    // nei supergruppi li usiamo solo se il gruppo ha i topic attivi.
+    // In the private chat we DON'T use topics anymore (like upload.ts);
+    // in supergroups we use them only if the group has topics turned on.
     const useTopic =
       ctx.chat.type === "supergroup" && ctx.chat.is_forum === true;
     const requestedBy =
@@ -307,11 +369,14 @@ link.on(
   },
 );
 
+// Registered AFTER the handler above: in the allowed groups, every message that
+// isn't a link stops here (no next()), so July's other features never see group chat.
 link.use(async (ctx, next) => {
   if (ctx.chat && ALLOWED_GROUP_IDS.includes(ctx.chat.id)) return;
   await next();
 });
 
+/** Layer 1: may this chat/person use links? Private: only listed people. Groups: only listed groups. */
 function canUseLinks(
   chatId: number,
   chatType: string,
@@ -321,11 +386,14 @@ function canUseLinks(
   return ALLOWED_GROUP_IDS.includes(chatId);
 }
 
-// ─── Coda: un link alla volta ────────────────────────────────────────────────
+// ─── Queue: one link at a time ───────────────────────────────────────────────
 
+// The queue is a chain of Promises: each job starts when the previous one ends.
+// `waiting` counts the jobs queued or running (for the MAX_QUEUE check).
 let queue: Promise<void> = Promise.resolve();
 let waiting = 0;
 
+/** Adds a job to the queue. A failing job is logged and doesn't block the next ones. */
 function enqueue(work: () => Promise<void>) {
   waiting++;
   queue = queue
@@ -336,10 +404,15 @@ function enqueue(work: () => Promise<void>) {
     });
 }
 
+/** For a clean shutdown: resolves when the queue is empty. (Not called yet.) */
 export function waitForDownloads(): Promise<void> {
   return queue;
 }
 
+/**
+ * Posts the "⏳ In coda" status message (in the 🔗 Link topic if useTopic)
+ * and returns the Job with everything processJob needs, including that message's id.
+ */
 async function openJob(
   api: Api,
   chatId: number,
@@ -371,8 +444,9 @@ async function openJob(
   return useTopic ? withTopic(api, chatId, send) : send(undefined);
 }
 
-// ─── Un link dall'inizio alla fine ───────────────────────────────────────────
+// ─── One link from start to finish ───────────────────────────────────────────
 
+/** Puts 👍 (done) or 👎 (failed) on the link message. Ignores errors: it's only a signal. */
 async function setReaction(
   api: Api,
   chatId: number,
@@ -388,11 +462,17 @@ async function setReaction(
       ]);
       return;
     } catch {
-      // fallback alla successiva
+      // fall back to the next one
     }
   }
 }
 
+/**
+ * The whole job for one link: check → download → collect → send → archive.
+ * The status message is edited at each step (🔍 ⬇️ 📤), then deleted at the end.
+ * On error the status shows 🚫 (refused) or ❌ (broken) and the link gets 👎.
+ * `finally` always deletes the temporary folder, success or not.
+ */
 async function processJob(api: Api, job: Job) {
   const setStatus = (text: string) =>
     api
@@ -434,7 +514,7 @@ async function processJob(api: Api, job: Job) {
     await api.deleteMessage(job.chatId, job.statusMsgId).catch(() => {});
     await setReaction(api, job.chatId, job.linkMsgId, "done");
 
-    // Copia nel gruppo archivio solo se il link l'hai mandato tu (ME) o viene dal gruppo
+    // Copy into the archive group only if you sent the link (ME), or there's no sender (e.g. an anonymous group admin)
     if (!job.senderId || job.senderId === ME) {
       await copyToArchive(api, job.chatId, sentIds);
     }
@@ -448,9 +528,14 @@ async function processJob(api: Api, job: Job) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// CONTROLLI SUL LINK (strati 2 e 3)
+// CHECKS ON THE LINK (layers 2 and 3)
 // ═══════════════════════════════════════════════════════════════════════════
 
+/**
+ * Turns the text into a clean URL, or throws Blocked.
+ * Adds https:// if missing, upgrades http to https, removes the #fragment,
+ * normalises X/Instagram mirror sites and tracking parameters, then checks its shape.
+ */
 function parseLink(raw: string): URL {
   let text = raw.trim();
   if (text.length > 2048) throw new Blocked("link troppo lungo");
@@ -467,7 +552,7 @@ function parseLink(raw: string): URL {
   if (url.protocol === "http:") url.protocol = "https:";
   url.hash = "";
 
-  // Pulizia e normalizzazione per X e Instagram:
+  // Clean-up and normalisation for X and Instagram:
   // 1. vxtwitter / fxtwitter / fixupx → x.com
   if (/^(?:www\.)?(?:fxtwitter|vxtwitter|fixupx)\.com$/i.test(url.hostname)) {
     url.hostname = "x.com";
@@ -476,7 +561,7 @@ function parseLink(raw: string): URL {
   if (/^(?:www\.)?ddinstagram\.com$/i.test(url.hostname)) {
     url.hostname = "www.instagram.com";
   }
-  // 3. Via i parametri di tracking che danno fastidio agli estrattori (igsh, igshid, s, t)
+  // 3. Remove tracking parameters that confuse the extractors (igsh, igshid, s, t)
   if (isDomain(url.hostname, ["instagram.com", "x.com", "twitter.com"])) {
     for (const param of [
       "igsh",
@@ -494,11 +579,16 @@ function parseLink(raw: string): URL {
   return url;
 }
 
+/** true if hostname is one of the domains or a subdomain of one ("www.x.com" matches "x.com"). */
 function isDomain(hostname: string, domains: string[]): boolean {
   const h = hostname.toLowerCase();
   return domains.some((d) => h === d || h.endsWith(`.${d}`));
 }
 
+/**
+ * Layer 2: refuses links with a suspicious SHAPE: not https, user:password@,
+ * a custom port, a raw IP address, an invalid top-level domain, or a local-network ending.
+ */
 function assertSafeShape(url: URL) {
   if (url.protocol !== "https:")
     throw new Blocked(`tipo di link non ammesso (${url.protocol})`);
@@ -524,6 +614,10 @@ function assertSafeShape(url: URL) {
   }
 }
 
+/**
+ * Layer 3: looks up the domain's IP addresses (DNS) and refuses it if ANY of them
+ * is private. Stops a public-looking domain that secretly points to 192.168.x.x.
+ */
 async function assertPublicHost(hostname: string) {
   let addresses: { address: string }[];
   try {
@@ -539,6 +633,11 @@ async function assertPublicHost(hostname: string) {
     throw new Blocked(`${hostname} punta a una rete privata (${bad.address})`);
 }
 
+/**
+ * true if the IP is a normal internet address.
+ * IPv4: not inside any PRIVATE_V4 range (same block = same number after dividing by the block size).
+ * IPv6: only the global range 2000::/3, minus documentation (2001:db8), Teredo (2001:0) and 6to4 (2002).
+ */
 function isPublicIp(ip: string): boolean {
   const version = isIP(ip);
 
@@ -565,10 +664,15 @@ function isPublicIp(ip: string): boolean {
   return false;
 }
 
+/** "192.168.1.1" → one number (each part is a "digit" in base 256), to compare ranges. */
 function ipv4ToNumber(ip: string): number {
   return ip.split(".").reduce((total, part) => total * 256 + Number(part), 0);
 }
 
+/**
+ * Layer 4: refuses to start if the SSD has less than MIN_FREE_GB free.
+ * `df -Pk` prints a table in kilobytes; column 4 (index 3) of the last line = available space.
+ */
 async function ensureFreeSpace() {
   await mkdir(WORK_DIR, { recursive: true, mode: 0o700 });
   const { stdout } = await execFileAsync(BIN.df, ["-Pk", WORK_DIR]);
@@ -581,19 +685,25 @@ async function ensureFreeSpace() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// DOWNLOAD (strati 4, 5 e 7) + ESTRATTORI X E INSTAGRAM
+// DOWNLOAD (layers 4, 5 and 7) + X AND INSTAGRAM EXTRACTORS
 // ═══════════════════════════════════════════════════════════════════════════
 
+/**
+ * Downloads everything behind the link into outDir, trying in order:
+ *   X → FxTwitter; Instagram → resolve /share/ links;
+ *   known site → yt-dlp / gallery-dl (Instagram → embed fallback);
+ *   anything else → treat it as a direct file link (downloadDirect).
+ */
 async function download(url: URL, jobDir: string, outDir: string) {
-  // 1. Se è un link di X / Twitter, proviamo prima l'API di FxTwitter:
-  //    funziona senza login sia per le foto/album che per i video/GIF.
+  // 1. If it's an X / Twitter link, try the FxTwitter API first:
+  //    it works without login for photos/albums and for videos/GIFs.
   if (isDomain(url.hostname, ["x.com", "twitter.com"])) {
     const ok = await tryDownloadX(url, outDir);
     if (ok) return;
   }
 
-  // 2. Se è un link di Instagram (inclusi /share/reel/... o /share/p/...),
-  //    risolviamo eventuali redirect /share/ prima di passarlo agli strumenti.
+  // 2. If it's an Instagram link (including /share/reel/... or /share/p/...),
+  //    resolve any /share/ redirect before passing it to the tools.
   let targetUrl = url;
   if (isDomain(url.hostname, ["instagram.com"])) {
     targetUrl = await resolveInstagramShareUrl(url);
@@ -605,8 +715,8 @@ async function download(url: URL, jobDir: string, outDir: string) {
     platform &&
     !MEDIA_EXT.includes(path.extname(targetUrl.pathname).toLowerCase())
   ) {
-    // Su Instagram: se è un post/carosello (/p/), proviamo prima gallery-dl o l'embed;
-    // se è un Reel (/reel/ o /reels/ o /tv/), proviamo prima yt-dlp.
+    // On Instagram: if it's a post/carousel (/p/), try gallery-dl or the embed first;
+    // if it's a Reel (/reel/ or /reels/ or /tv/), try yt-dlp first.
     const firstTool: Tool =
       isDomain(targetUrl.hostname, ["instagram.com"]) &&
       /^\/p\//i.test(targetUrl.pathname)
@@ -617,7 +727,7 @@ async function download(url: URL, jobDir: string, outDir: string) {
       await downloadWithTools(targetUrl, firstTool, jobDir, outDir);
       return;
     } catch (toolError) {
-      // Fallback speciale per Instagram senza cookie: estrazione da /embed/captioned/ o VxInstagram
+      // Special fallback for Instagram without cookies: extract from /embed/captioned/
       if (isDomain(targetUrl.hostname, ["instagram.com"])) {
         const ok = await tryDownloadInstagramFallback(targetUrl, outDir);
         if (ok) return;
@@ -632,6 +742,7 @@ async function download(url: URL, jobDir: string, outDir: string) {
   }
 }
 
+/** The PLATFORMS entry for this hostname, or undefined if the site isn't listed. */
 function findPlatform(hostname: string) {
   return PLATFORMS.find((platform) =>
     platform.domains.some(
@@ -640,8 +751,9 @@ function findPlatform(hostname: string) {
   );
 }
 
-// ─── Estrattore dedicato X / Twitter (via api.fxtwitter.com) ─────────────────
+// ─── Dedicated X / Twitter extractor (via api.fxtwitter.com) ─────────────────
 
+// The parts of FxTwitter's JSON answer we use. Everything optional: never trust the shape.
 type FxMediaItem = {
   type?: string; // "photo" | "video" | "gif"
   url?: string;
@@ -659,8 +771,10 @@ type FxResponse = {
 };
 
 /**
- * Scarica foto, caroselli e video da X/Twitter interrogando api.fxtwitter.com.
- * Non richiede cookie né login e supporta tweet con foto singole, multi-foto e video MP4.
+ * Downloads photos, carousels and videos from X/Twitter by asking api.fxtwitter.com.
+ * Needs no cookies or login, and handles single-photo, multi-photo and MP4 video tweets.
+ * Returns true if it saved at least one file; false = let the other tools try
+ * (it also empties outDir, so they start clean).
  */
 async function tryDownloadX(url: URL, outDir: string): Promise<boolean> {
   const match = /^\/(?:([^/]+)\/status|i\/web\/status|i\/status)\/(\d+)/i.exec(
@@ -690,7 +804,7 @@ async function tryDownloadX(url: URL, outDir: string): Promise<boolean> {
     for (const item of items.slice(0, MAX_ITEMS)) {
       if (!item.url) continue;
       const mediaUrl = new URL(item.url);
-      // Per le foto di Twitter, chiediamo la qualità originale se possibile
+      // For Twitter photos, ask for the original quality where possible
       if (
         mediaUrl.hostname.endsWith("twimg.com") &&
         /\.(?:jpg|jpeg|png)$/i.test(mediaUrl.pathname)
@@ -724,12 +838,13 @@ async function tryDownloadX(url: URL, outDir: string): Promise<boolean> {
   }
 }
 
-// ─── Estrattore e Resolver per Instagram ─────────────────────────────────────
+// ─── Instagram extractor and resolver ────────────────────────────────────────
 
 /**
- * I nuovi link condivisi dall'app Instagram hanno la forma:
- * https://www.instagram.com/share/reel/XXXX/ o /share/p/XXXX/
- * Seguiamo il redirect per ottenere il vero link /reel/XXXX/ o /p/XXXX/.
+ * Links shared from the Instagram app look like:
+ * https://www.instagram.com/share/reel/XXXX/ or /share/p/XXXX/
+ * We follow the redirect to get the real /reel/XXXX/ or /p/XXXX/ link.
+ * If anything fails, the original link is returned unchanged.
  */
 async function resolveInstagramShareUrl(url: URL): Promise<URL> {
   if (!/^\/share\//i.test(url.pathname)) return url;
@@ -745,10 +860,10 @@ async function resolveInstagramShareUrl(url: URL): Promise<URL> {
 }
 
 /**
- * Fallback per Instagram quando yt-dlp e gallery-dl vengono bloccati senza login:
- * 1. Prova la pagina pubblica `/p/<shortcode>/embed/captioned/` che contiene nel JSON/HTML
- *    gli URL CDN (`scontent*.cdninstagram.com`) di video e immagini del post/carosello.
- * 2. Se ancora non basta, prova i metadati JSON di vxinstagram / kkinstagram.
+ * Fallback for Instagram when yt-dlp and gallery-dl are blocked without login:
+ * fetches the public page `/p/<shortcode>/embed/captioned/`, whose JSON/HTML contains
+ * the CDN URLs (`scontent*.cdninstagram.com`) of the post's/carousel's videos and images,
+ * and downloads them. Returns true if it saved at least one file.
  */
 async function tryDownloadInstagramFallback(
   url: URL,
@@ -777,7 +892,7 @@ async function tryDownloadInstagramFallback(
         .replace(/\\\//g, "/")
         .replace(/&amp;/g, "&");
       if (!cleaned.startsWith("https://")) return;
-      // Evitiamo le miniature piccole (s150x150, p150x150, s64x64)
+      // Skip the small thumbnails (s150x150, p150x150, s64x64)
       if (/[/_][sp]\d{2,3}x\d{2,3}[/_]/i.test(cleaned)) return;
       const baseKey = cleaned.split("?")[0] ?? cleaned;
       if (seen.has(baseKey)) return;
@@ -785,29 +900,29 @@ async function tryDownloadInstagramFallback(
       mediaUrls.push({ url: cleaned, ext });
     };
 
-    // 1. Cerchiamo `contextJSON` (contiene l'intero carosello o il video in alta risoluzione)
+    // 1. Look for `contextJSON` (it holds the whole carousel or the high-resolution video)
     const contextMatch = /"contextJSON"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(html);
     if (contextMatch?.[1]) {
       try {
         const unescaped = JSON.parse(`"${contextMatch[1]}"`) as string;
-        // Video URLs nel JSON
+        // Video URLs in the JSON
         for (const m of unescaped.matchAll(
           /"video_url"\s*:\s*"(https:[^"]+)"/g,
         )) {
           if (m[1]) addMedia(m[1], ".mp4");
         }
-        // Immagini ad alta risoluzione nel JSON (display_url)
+        // High-resolution images in the JSON (display_url)
         for (const m of unescaped.matchAll(
           /"display_url"\s*:\s*"(https:[^"]+)"/g,
         )) {
           if (m[1]) addMedia(m[1], ".jpg");
         }
       } catch {
-        // procediamo con i selettori HTML sotto
+        // go on with the HTML selectors below
       }
     }
 
-    // 2. Se contextJSON non c'era, cerchiamo i tag EmbeddedMediaVideo / EmbeddedMediaImage nell'HTML
+    // 2. If there was no contextJSON, look for EmbeddedMediaImage tags and <video> in the HTML
     if (mediaUrls.length === 0) {
       for (const m of html.matchAll(
         /class="EmbeddedMediaImage"[^>]+src="([^"]+)"/g,
@@ -853,8 +968,13 @@ async function tryDownloadInstagramFallback(
   }
 }
 
-// ─── yt-dlp e gallery-dl ─────────────────────────────────────────────────────
+// ─── yt-dlp and gallery-dl ───────────────────────────────────────────────────
 
+/**
+ * Runs the downloaders in the sandbox: `first` first, then the other one if the
+ * first fails or finds nothing. Empties outDir between attempts.
+ * A Blocked error (e.g. too big) stops at once: the other tool would hit the same limit.
+ */
 async function downloadWithTools(
   url: URL,
   first: Tool,
@@ -865,8 +985,8 @@ async function downloadWithTools(
     first === "ytdlp" ? ["ytdlp", "gallery"] : ["gallery", "ytdlp"];
   let lastError: unknown;
 
-  // Se hai messo un file cookies.txt sul Pi, lo copiamo dentro jobDir così i tool
-  // nella sandbox possono leggerlo senza accedere a /mnt o /home.
+  // If you put a cookies.txt file on the Pi, copy it inside jobDir so the tools
+  // in the sandbox can read it without access to /mnt or /home.
   const sandboxCookies = await prepareCookiesInSandbox(jobDir);
 
   for (const tool of order) {
@@ -888,6 +1008,10 @@ async function downloadWithTools(
   throw lastError ?? new Blocked("nel link non ho trovato foto o video");
 }
 
+/**
+ * Copies cookies.txt into the job folder and gives it to the sandbox user.
+ * Returns its new path, or undefined if there's no cookies file (or the copy failed).
+ */
 async function prepareCookiesInSandbox(
   jobDir: string,
 ): Promise<string | undefined> {
@@ -907,6 +1031,13 @@ async function prepareCookiesInSandbox(
   }
 }
 
+/**
+ * yt-dlp's command-line options. The important ones:
+ *   --ignore-config / --no-cache-dir  ignore any settings files: behave the same every time
+ *   --use-extractors default,-generic  only real site extractors, never "try anything" mode
+ *   -S res:1080,vcodec:h264,...  prefer ≤1080p H.264 MP4: plays everywhere, incl. Telegram
+ *   --restrict-filenames  safe file names; -o "%(autonumber)02d.%(ext)s" → 01.mp4, 02.mp4...
+ */
 function ytdlpArgs(outDir: string, cookiesPath?: string): string[] {
   const args = [
     "--ignore-config",
@@ -943,6 +1074,7 @@ function ytdlpArgs(outDir: string, cookiesPath?: string): string[] {
   return args;
 }
 
+/** gallery-dl's command-line options: same ideas as ytdlpArgs (limits, timeouts, output folder). */
 function galleryArgs(outDir: string, cookiesPath?: string): string[] {
   const args = [
     "--config-ignore",
@@ -966,10 +1098,17 @@ function galleryArgs(outDir: string, cookiesPath?: string): string[] {
   return args;
 }
 
-// ─── Link diretti ────────────────────────────────────────────────────────────
+// ─── Direct links ────────────────────────────────────────────────────────────
 
+// What downloadDirect found: a file it saved, or an HTML page of a known site
+// (which must go to yt-dlp/gallery-dl instead).
 type DirectResult = { kind: "saved" } | { kind: "page"; url: URL; first: Tool };
 
+/**
+ * Downloads a link that points straight to a file (e.g. https://site.com/photo.jpg).
+ * The server's Content-Type decides: a DIRECT_TYPES type → saved as 01.<ext>;
+ * an HTML page of a PLATFORMS site → returned as "page"; anything else → refused.
+ */
 async function downloadDirect(url: URL, outDir: string): Promise<DirectResult> {
   const signal = AbortSignal.timeout(JOB_TIMEOUT_MS);
   const { response, finalUrl } = await safeFetch(url, signal);
@@ -999,6 +1138,11 @@ async function downloadDirect(url: URL, outDir: string): Promise<DirectResult> {
   );
 }
 
+/**
+ * Layer 7: fetch() that follows redirects BY HAND (redirect: "manual"), re-checking
+ * every hop with assertSafeShape + assertPublicHost. Otherwise a public site could
+ * redirect July to a private address. Returns the final response and its URL.
+ */
 async function safeFetch(
   start: URL,
   signal: AbortSignal,
@@ -1036,6 +1180,10 @@ async function safeFetch(
   throw new Blocked("troppi redirect");
 }
 
+/**
+ * Streams a response into a file, chunk by chunk, stopping if it goes over MAX_FILE_MB
+ * (it doesn't trust the declared size alone). "wx" = fail if the file already exists.
+ */
 async function saveBody(response: Response, file: string) {
   const declared = Number(response.headers.get("content-length") ?? 0);
   if (declared > MAX_FILE_MB * MB) {
@@ -1064,8 +1212,18 @@ async function saveBody(response: Response, file: string) {
   }
 }
 
-// ─── Sandbox (strato 5) ──────────────────────────────────────────────────────
+// ─── Sandbox (layer 5) ───────────────────────────────────────────────────────
 
+/**
+ * Runs a program as safely as possible and returns what it printed.
+ * The final command is a chain of wrappers, each adding one protection:
+ *   nice -n 10          → low CPU priority (the Pi stays responsive)
+ *   ionice -c 2 -n 7    → low disk priority
+ *   setpriv ... (dropRoot) → run as the powerless july-dl user
+ *   bwrap ... (sandboxArgs) → a sandbox that sees almost nothing of the system
+ *   command args        → the actual program (yt-dlp, ffprobe, ...)
+ * Also kills it after JOB_TIMEOUT_MS, or if watchSize sees the folder grow too big.
+ */
 async function runSandboxed(
   command: string,
   args: string[],
@@ -1122,6 +1280,16 @@ async function runSandboxed(
   }
 }
 
+/**
+ * bwrap (bubblewrap) options: what the sandboxed program can see.
+ *   --ro-bind / /       the whole system, READ-ONLY
+ *   --tmpfs /home ...   then hide private folders behind empty fake ones
+ *   docker.sock → /dev/null  no way to control Docker (that would mean full control of the Pi)
+ *   --bind jobDir       the only writable place: this job's own folder
+ *   --unshare-all --share-net  isolated from everything except the network
+ *   --die-with-parent   if July dies, the sandboxed program dies too
+ *   --clearenv          no environment variables from July (no tokens leaking in)
+ */
 function sandboxArgs(jobDir: string): string[] {
   const args = ["--ro-bind", "/", "/"];
 
@@ -1167,8 +1335,13 @@ function sandboxArgs(jobDir: string): string[] {
   return args;
 }
 
+// Cached result of sandboxWorks: the test runs only once per July start.
 let sandboxStatus: Promise<boolean> | undefined;
 
+/**
+ * Tests whether bwrap works on this machine by running `true` inside a minimal sandbox.
+ * `??=` = assign only if it's still undefined, so the test runs the first time only.
+ */
 function sandboxWorks(): Promise<boolean> {
   const [command = BIN.bwrap, ...args] = [
     ...dropRoot(),
@@ -1190,6 +1363,7 @@ function sandboxWorks(): Promise<boolean> {
   return sandboxStatus;
 }
 
+/** If July runs as root: the setpriv prefix that switches to the july-dl user. Otherwise nothing. */
 function dropRoot(): string[] {
   if (!RUNNING_AS_ROOT) return [];
   return [
@@ -1202,6 +1376,7 @@ function dropRoot(): string[] {
   ];
 }
 
+/** Every 3 seconds, adds up the file sizes in dir; above MAX_JOB_MB it aborts the download. */
 function watchSize(dir: string, controller: AbortController) {
   return setInterval(async () => {
     let total = 0;
@@ -1212,8 +1387,14 @@ function watchSize(dir: string, controller: AbortController) {
   }, 3000);
 }
 
+// Leftover job folders (from a crash) are deleted once, on the first job after starting.
 let leftoversCleaned = false;
 
+/**
+ * Creates this job's private folder: job-XXXXXX/ with out/ (the downloads) and
+ * home/ (a fake home for the tools). mkdtemp picks a random unique name.
+ * Mode 0o700 = only the owner can open it. If July is root, it's given to july-dl.
+ */
 async function createJobDir(): Promise<string> {
   await mkdir(WORK_DIR, { recursive: true, mode: 0o700 });
 
@@ -1239,9 +1420,13 @@ async function createJobDir(): Promise<string> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// VERIFICA DEI FILE (strato 6)
+// FILE CHECKS (layer 6)
 // ═══════════════════════════════════════════════════════════════════════════
 
+/**
+ * Checks every downloaded file in name order. Skips hidden and half-finished files
+ * (.part, .ytdl...). Returns the good ones as Media, and how many were rejected.
+ */
 async function collect(
   outDir: string,
   jobDir: string,
@@ -1259,6 +1444,11 @@ async function collect(
   return { media, rejected };
 }
 
+/**
+ * Decides what a file really is, or undefined if it's not acceptable:
+ * right extension, a real non-empty file, readable by ffprobe, and (for images)
+ * the right "magic bytes". Never trusts the extension alone.
+ */
 async function inspectFile(
   file: string,
   jobDir: string,
@@ -1310,6 +1500,7 @@ async function inspectFile(
   return undefined;
 }
 
+// The parts of ffprobe's JSON output we use.
 type ProbeStream = {
   codec_type?: string;
   width?: number;
@@ -1321,6 +1512,7 @@ type Probe = {
   format?: { duration?: string; tags?: Record<string, string> };
 };
 
+/** Runs ffprobe (in the sandbox) to read a file's streams and duration. undefined if it fails. */
 async function runProbe(
   file: string,
   jobDir: string,
@@ -1349,6 +1541,11 @@ async function runProbe(
   }
 }
 
+/**
+ * Reads the first 12 bytes of the file and checks they match the image format
+ * ("magic bytes"): JPEG starts with FF D8 FF, PNG with 89 "PNG", GIF with "GIF8",
+ * WebP with "RIFF....WEBP". A renamed .exe fails this check.
+ */
 async function hasImageSignature(file: string, ext: string): Promise<boolean> {
   const handle = await open(file, "r");
   try {
@@ -1369,6 +1566,11 @@ async function hasImageSignature(file: string, ext: string): Promise<boolean> {
   }
 }
 
+/**
+ * Photo or document? Telegram's photo limits: ≤ 10 MB, width + height ≤ 10000,
+ * sides ratio ≤ 20. Anything bigger is sent as a file. WebP is converted to JPG
+ * (in the sandbox) because Telegram doesn't take WebP as a photo.
+ */
 async function photoOrDocument(
   file: string,
   ext: string,
@@ -1411,6 +1613,7 @@ async function photoOrDocument(
   }
 }
 
+/** The same tags with lowercase names ("Title" → "title"), so lookups always work. */
 function lowerKeys(
   tags: Record<string, string> = {},
 ): Record<string, string | undefined> {
@@ -1420,13 +1623,19 @@ function lowerKeys(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// INVIO A TELEGRAM
+// SENDING TO TELEGRAM
 // ═══════════════════════════════════════════════════════════════════════════
 
+/** true for photos and videos (the only media that can go in an album). */
 function isVisual(item: Media): item is VisualMedia {
   return item.kind === "photo" || item.kind === "video";
 }
 
+/**
+ * Sends all the media. 2+ photos/videos → albums of up to 10 (Telegram's limit);
+ * everything else one by one. The caption goes only on the FIRST message sent
+ * (takeCaption hands it out once). Returns the ids of the sent messages.
+ */
 async function deliver(
   api: Api,
   job: Job,
@@ -1464,6 +1673,7 @@ async function deliver(
   return sent;
 }
 
+/** Turns one photo/video into an album item for sendMediaGroup. */
 function toAlbumItem(item: VisualMedia, caption: string | undefined) {
   const file = new InputFile(item.file);
   if (item.kind === "photo") return InputMediaBuilder.photo(file, { caption });
@@ -1476,6 +1686,7 @@ function toAlbumItem(item: VisualMedia, caption: string | undefined) {
   });
 }
 
+/** Sends one media with the right Telegram method for its kind. Returns the message id. */
 async function sendOne(
   api: Api,
   job: Job,
@@ -1522,6 +1733,8 @@ async function sendOne(
           disable_content_type_detection: true,
         })
       ).message_id;
+    // `never`: if one day you add a kind to Media and forget it here,
+    // TypeScript shows an error on this line. A safety net, it never runs.
     default: {
       const unhandled: never = item;
       throw new Error(`Tipo non gestito: ${JSON.stringify(unhandled)}`);
@@ -1529,6 +1742,11 @@ async function sendOne(
   }
 }
 
+/**
+ * Copies the sent messages into the 🔗 Link topic of the archive group.
+ * Skipped if archiving is off, if there's nothing to copy, or if we're already
+ * in the archive group. Failures are only logged: the user already has their media.
+ */
 async function copyToArchive(
   api: Api,
   fromChatId: number,
@@ -1555,14 +1773,18 @@ async function copyToArchive(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// TOPIC 🔗 Link
+// 🔗 Link TOPIC
 // ═══════════════════════════════════════════════════════════════════════════
 
+// chat id → id of its 🔗 Link topic.
 type TopicMap = Record<string, number>;
 
+// The map read from TOPICS_FILE (kept in memory), and the topics being created right now
+// (so two links arriving together don't create two topics).
 let topics: TopicMap | undefined;
 const creating = new Map<number, Promise<number | undefined>>();
 
+/** Reads the topics file once, then uses the memory copy. Missing or broken file → empty map. */
 async function loadTopics(): Promise<TopicMap> {
   if (!topics) {
     try {
@@ -1574,6 +1796,7 @@ async function loadTopics(): Promise<TopicMap> {
   return topics;
 }
 
+/** Saves the map "atomically": write a .tmp file, then rename it over the real one. */
 async function saveTopics(map: TopicMap) {
   await mkdir(path.dirname(TOPICS_FILE), { recursive: true });
   const temp = `${TOPICS_FILE}.tmp`;
@@ -1581,6 +1804,7 @@ async function saveTopics(map: TopicMap) {
   await rename(temp, TOPICS_FILE);
 }
 
+/** The 🔗 Link topic of a chat: known → return it; being created → wait; otherwise create it. */
 async function getTopic(api: Api, chatId: number): Promise<number | undefined> {
   const map = await loadTopics();
   const known = map[chatId];
@@ -1596,6 +1820,7 @@ async function getTopic(api: Api, chatId: number): Promise<number | undefined> {
   return pending;
 }
 
+/** Creates the topic on Telegram and saves it. undefined if it fails (e.g. topics are off). */
 async function createTopic(
   api: Api,
   chatId: number,
@@ -1615,6 +1840,10 @@ async function createTopic(
   }
 }
 
+/**
+ * Runs an action in the chat's 🔗 Link topic. If Telegram says the topic is gone
+ * (deleted or closed by hand), it forgets it, creates a new one and retries once.
+ */
 async function withTopic<T>(
   api: Api,
   chatId: number,
@@ -1636,9 +1865,14 @@ async function withTopic<T>(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// UTILITÀ
+// UTILITIES
 // ═══════════════════════════════════════════════════════════════════════════
 
+/**
+ * A short, readable error for the status message (max 300 characters).
+ * Prefers the program's own error output (stderr), and from that the last line
+ * containing "error"; strips yt-dlp's "ERROR:" prefix.
+ */
 function errorText(error: unknown): string {
   if (error instanceof GrammyError) return error.description;
 

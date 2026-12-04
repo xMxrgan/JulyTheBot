@@ -140,6 +140,10 @@
  *  /connect is running, your answers must reach this file, not the LLM.
  *  If July already has its own /cancel registered earlier, register this file
  *  before it, or rename this file's command.
+ *
+ *  ⚠️ STATUS: index.ts does NOT do this yet, so /connect, /cancel and /home
+ *  don't answer. Note too that this file reads your ID from OWNER_TELEGRAM_ID,
+ *  while upload.ts and link.ts read MORGAN_ID: one name for both would be simpler.
  * ============================================================================
  */
 
@@ -396,6 +400,7 @@ const MODE_LABELS: Record<string, string> = {
   heat_cool: "🌗 Heat/Cool",
 };
 
+/** The friendly name of a mode ("cool" → "❄️ Cool"), or the raw name if it's not in MODE_LABELS. */
 function modeLabel(mode: string): string {
   return MODE_LABELS[mode] ?? mode;
 }
@@ -780,6 +785,13 @@ async function handleFlowAnswer(
 // 8. Wiring: commands and buttons
 // ============================================================================
 
+/**
+ * Build the Home feature: checks the settings, registers all the commands and
+ * buttons on a new Composer, and returns it for index.ts to plug in
+ * (bot.use(createHomeFeature())).
+ * It's a function (not a ready-made `export const`) so the settings check
+ * runs when you plug it in, and a missing HA_TOKEN stops July right at startup.
+ */
 export function createHomeFeature(): Composer<Context> {
   // Fail at startup, not at the first button tap, if the config is missing.
   if (!HA_TOKEN) throw new Error("home.ts: HA_TOKEN is missing in July's .env");
