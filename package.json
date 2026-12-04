@@ -16,8 +16,8 @@
     "start": "bun index.ts",
     "check": "bun build ./index.ts --target bun --outfile /tmp/july-check.js",
     "typecheck": "tsc --noEmit",
-    "generate": "drizzle-kit generate --config=src/db/drizzle.config.ts",
-    "migrate": "drizzle-kit migrate --config=src/db/drizzle.config.ts"
+    "generate": "drizzle-kit generate --config=src/core/db/drizzle.config.ts",
+    "migrate": "drizzle-kit migrate --config=src/core/db/drizzle.config.ts"
   },
   "devDependencies": {
     "@types/pg": "^8.23.1",

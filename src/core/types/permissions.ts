@@ -1,5 +1,5 @@
 import { bigint } from "zod";
-import { Role } from "../methods/users/user.types";
+import { Role } from "../users/user.types";
 
 const UserRole = {
   admin: "admin",

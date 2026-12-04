@@ -1,5 +1,5 @@
-import { CreateUser } from "./db/schema/users.schema";
-import { createUser } from "./methods/users/user.repository";
+import { CreateUser } from "../../core/db/schema/users.schema";
+import { createUser } from "../../core/users/user.repository";
 
 export const MusicDirectory = "/mnt/storage/shared/inbox";
 export const CinemaDirectory = "/mnt/storage/shared/movies_inbox";

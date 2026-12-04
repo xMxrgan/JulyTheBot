@@ -13,7 +13,7 @@ import {
 import { basename, dirname, extname, join, parse } from "node:path";
 // ApiDirectory: dove la Bot API locale salva i file scaricati, visto dal bot.
 // Directories: l'elenco delle cartelle di destinazione (label, percorso, estensioni).
-import { ApiDirectory, Directories } from "../../utils";
+import { ApiDirectory, Directories } from "./destinations";
 
 // ─── Utenti e configurazione ─────────────────────────────────────────────
 // TODO TEMPORARY, it has to be auth by a db soon

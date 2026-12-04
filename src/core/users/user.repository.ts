@@ -2,12 +2,12 @@
 // Qui parliamo solo con il database: niente regole di business.
 // Le decisioni ("quando" e "perché" salvare) stanno nel service.
 import { eq } from "drizzle-orm";
-import { db } from "../../db";
+import { db } from "../db";
 import {
   users,
   type CreateUser,
   type User,
-} from "../../db/schema/users.schema";
+} from "../db/schema/users.schema";
 
 // Inserisce una riga nuova e la restituisce.
 // returning() ci ridà la riga appena salvata, con id e updatedAt generati dal DB.

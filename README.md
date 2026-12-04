@@ -14,19 +14,22 @@ Questo file contiene tutto quello che serve per usarlo, modificarlo, rimetterlo 
 
 1. [Come è fatto](#come-è-fatto)
 2. [Dove sta cosa](#dove-sta-cosa)
-3. [Comandi Telegram](#comandi-telegram)
-4. [Lavorare sul Pi: SSH e come incollare i comandi](#lavorare-sul-pi-ssh-e-come-incollare-i-comandi)
-5. [Sviluppo e deploy](#sviluppo-e-deploy)
-6. [Gestire il servizio July](#gestire-il-servizio-july)
-7. [Gestire Ollama e i modelli](#gestire-ollama-e-i-modelli)
-8. [Memoria](#memoria)
-9. [Persone e compartimenti](#persone-e-compartimenti)
-10. [Dove mettere le mani](#dove-mettere-le-mani)
-11. [Risoluzione problemi](#risoluzione-problemi)
-12. [Installazione da zero](#installazione-da-zero)
-13. [Tenere leggero il Pi](#tenere-leggero-il-pi)
-14. [Privacy e sicurezza](#privacy-e-sicurezza)
-15. [Limiti del modello](#limiti-del-modello)
+3. [Requisiti](#requisiti)
+4. [Struttura del codice](#struttura-del-codice)
+5. [Comandi Telegram](#comandi-telegram)
+6. [Lavorare sul Pi: SSH e come incollare i comandi](#lavorare-sul-pi-ssh-e-come-incollare-i-comandi)
+7. [Sviluppo e deploy](#sviluppo-e-deploy)
+8. [Gestire il servizio July](#gestire-il-servizio-july)
+9. [Gestire Ollama e i modelli](#gestire-ollama-e-i-modelli)
+10. [Memoria](#memoria)
+11. [Persone e compartimenti](#persone-e-compartimenti)
+12. [Dove mettere le mani](#dove-mettere-le-mani)
+13. [Risoluzione problemi](#risoluzione-problemi)
+14. [Installazione da zero](#installazione-da-zero)
+15. [Tenere leggero il Pi](#tenere-leggero-il-pi)
+16. [Privacy e sicurezza](#privacy-e-sicurezza)
+17. [Limiti del modello](#limiti-del-modello)
+18. [Problemi noti nel codice](#problemi-noti-nel-codice)
 
 ---
 
@@ -96,6 +99,72 @@ Esempio:
 TELEGRAM_BOT_TOKEN='123456789:ABC-il-tuo-token'
 AI_MODEL=qwen3:4b-instruct-2507-q4_K_M
 ```
+
+Altre variabili lette dal codice:
+
+| Variabile            | Valore predefinito                          | Dove si usa                                        |
+| -------------------- | ------------------------------------------- | -------------------------------------------------- |
+| `DATABASE_URL`       | nessuno (il database resta spento)          | `src/core/db/`: PostgreSQL per utenti e ruoli       |
+| `MORGAN_ID`          | — (in `link.ts`: il tuo ID)                 | il tuo ID Telegram: upload, link, admin            |
+| `OWNER_TELEGRAM_ID`  | —                                           | `home.ts`                                          |
+| `ARCHIVE_GROUP_ID`   | —                                           | gruppo archivio per upload e link                  |
+| `HA_URL`, `HA_TOKEN` | `http://127.0.0.1:8123`, vuoto              | Home Assistant (`home.ts`)                         |
+| `JULY_LINK_DIR`      | `/mnt/storage/july-downloads`               | cartella temporanea dei link                       |
+| `JULY_COOKIES_FILE`  | `/mnt/storage/apps/july/cookies.txt`        | cookie per yt-dlp                                  |
+| `JULY_STATE_FILE`    | `/mnt/storage/apps/july/upload-state.json`  | stato degli upload                                 |
+
+---
+
+## Requisiti
+
+| Cosa | Perché |
+| --- | --- |
+| **Raspberry Pi** con Raspberry Pi OS 64-bit e **systemd** | July gira come servizio `july` |
+| [**Bun**](https://bun.sh) | esegue il TypeScript direttamente (`bun index.ts`) |
+| **Docker** | i container `july-api` (Bot API locale, per i file grandi) e `ollama` (modello AI) |
+| Un **bot Telegram** creato con @BotFather | `TELEGRAM_BOT_TOKEN` |
+| **PostgreSQL** (opzionale, in arrivo) | utenti e ruoli con Drizzle (`DATABASE_URL`) |
+| `yt-dlp`, `curl`, `ffprobe` (ffmpeg) | la funzione link: scaricare e riconoscere i file |
+| SSD montato in `/mnt/storage` | file caricati, ricordi, download |
+| Sul Mac, per sviluppare | Bun, e TypeScript se vuoi `bun run typecheck` (non è tra le dipendenze) |
+
+Tutto il resto (rete `llm`, modelli, servizio systemd, `july-api`) è in [Installazione da zero](#installazione-da-zero).
+
+---
+
+## Struttura del codice
+
+Segue le regole di [`docs/ARCHITETTURA.md`](docs/ARCHITETTURA.md): **`core/` contiene i pezzi comuni, `features/` le funzioni del bot.** Una funzione può usare `core/`, `core/` non importa mai da una funzione.
+
+```
+JulyTheBot/
+├── index.ts                    avvio: crea il bot, registra i gestori in ordine
+├── src/
+│   ├── core/                   pezzi comuni, usati da tutte le funzioni
+│   │   ├── db/
+│   │   │   ├── index.ts        la connessione Drizzle (una sola per tutto il bot)
+│   │   │   ├── schema/         le tabelle (users.schema.ts …): drizzle-kit le trova da solo
+│   │   │   ├── migrations/     SQL generato da `bun run generate`: non si modifica a mano
+│   │   │   └── drizzle.config.ts
+│   │   ├── users/              persone e ruoli: repository (query), service (logica), types
+│   │   └── types/              tipi condivisi (chat, permessi)
+│   └── features/               una funzione del bot = un file, o una cartella se ha più file
+│       ├── upload/             upload.ts + destinations.ts (cartelle ed estensioni di destinazione)
+│       ├── admin.ts · ai.ts · memory.ts · link.ts · home.ts · authenticate.ts
+└── docs/                       guide, roadmap, decisioni
+```
+
+**Dove va il codice nuovo:**
+
+| Vuoi… | Mettilo in |
+| --- | --- |
+| una funzione nuova del bot | `src/features/<nome>.ts`, o `src/features/<nome>/` se ha più file; poi `bot.use(...)` in `index.ts`, **nell'ordine giusto** |
+| una tabella | `src/core/db/schema/<nome>.schema.ts`, poi `bun run generate` e `bun run migrate` |
+| qualcosa che serve a più funzioni (notifiche, scheduler, permessi) | `src/core/` |
+| uno script da lanciare a mano | `scripts/` |
+| test | `tests/` (`bun test`) |
+
+Comandi utili sul Mac: `bun run dev` (riavvio automatico), `bun run check` (controlla che il bot compili, senza avviarlo), `bun run typecheck`.
 
 ---
 
@@ -260,7 +329,7 @@ Due copie dello stesso bot che chiedono messaggi a Telegram nello stesso momento
 
 ### Misurare i tempi di risposta
 
-Per capire dove va il tempo, in `askModel` dentro `features/ai.ts` puoi aggiungere, subito dopo `const data = await response.json()`, questa riga. Ollama misura i tempi in nanosecondi, quindi `/ 1e9` li converte in secondi:
+Per capire dove va il tempo, in `askModel` dentro `src/features/ai.ts` puoi aggiungere, subito dopo `const data = await response.json()`, questa riga. Ollama misura i tempi in nanosecondi, quindi `/ 1e9` li converte in secondi:
 
 ```ts
 console.log(
@@ -409,14 +478,18 @@ docker update --memory=4g --memory-swap=4g ollama
   ```
 
 - A ogni messaggio i ricordi entrano nella parte fissa del prompt. Finché non cambiano, Ollama riusa quella parte già elaborata.
-- Limiti, in `features/memory.ts`: al massimo `MAX_FACTS = 30` ricordi lunghi `MAX_LENGTH = 200` caratteri. Più ricordi significano prompt più lunghi e risposte più lente.
-- La conversazione in corso è separata dai ricordi: sono gli ultimi `MAX_TURNS = 10` scambi, in `features/ai.ts`, tenuti solo in RAM. Si azzera con `/reset` o quando July si riavvia.
+- Limiti, in `src/features/memory.ts`: al massimo `MAX_FACTS = 30` ricordi lunghi `MAX_LENGTH = 200` caratteri. Più ricordi significano prompt più lunghi e risposte più lente.
+- La conversazione in corso è separata dai ricordi: sono gli ultimi `MAX_TURNS = 10` scambi, in `src/features/ai.ts`, tenuti solo in RAM. Si azzera con `/reset` o quando July si riavvia.
 
 ---
 
 ## Persone e compartimenti
 
-July riconosce chi scrive dal **Telegram ID**, che Telegram allega a ogni messaggio e che non si può falsificare. Le persone stanno in `features/users.ts`:
+July riconosce chi scrive dal **Telegram ID**, che Telegram allega a ogni messaggio e che non si può falsificare.
+
+> **In transizione:** `features/users.ts` non esiste più. Le persone stanno passando dalla lista `USERS` nel codice alla tabella `users` del database (`src/core/db/schema/users.schema.ts`, con `src/core/users/` per le query e i ruoli). Finché il passaggio non è finito, `ai.ts` e `memory.ts` importano ancora `./users` e non compilano. Questa sezione descrive come funzionava con la lista.
+
+Le persone stavano in `features/users.ts`:
 
 ```ts
 const USERS: User[] = [
@@ -456,19 +529,19 @@ const USERS: User[] = [
 | Vuoi…                                            | File                 | Cosa cambiare                                                                               |
 | ------------------------------------------------ | -------------------- | ------------------------------------------------------------------------------------------- |
 | Cambiare modello                                 | `.env` sul Pi        | `AI_MODEL`, poi `sudo systemctl restart july`                                               |
-| Cambiare carattere o regole di July              | `features/ai.ts`     | le frasi in `buildSystemPrompt`                                                             |
-| Fargli riconoscere altre domande sul server      | `features/ai.ts`     | aggiungi parole a `SERVER_WORDS`                                                            |
-| Allegare un dato nuovo, per esempio da Navidrome | `features/ai.ts`     | una funzione che lo legge, sul modello di `serverStatus`, e un nuovo `if` in `extraDataFor` |
-| Risposte più lunghe o più creative               | `features/ai.ts`     | `num_predict` e `temperature` in `askModel`                                                 |
-| Ricordare più o meno conversazione               | `features/ai.ts`     | `MAX_TURNS`                                                                                 |
-| Più o meno ricordi                               | `features/memory.ts` | `MAX_FACTS` e `MAX_LENGTH`                                                                  |
-| Altre frasi per "ricorda che"                    | `features/memory.ts` | aggiungi la frase a `SAVE_PHRASES`, con lo spazio finale                                    |
-| Aggiungere una persona                           | `features/users.ts`  | una riga in `USERS`                                                                         |
-| Un nuovo comando admin                           | `features/admin.ts`  | una riga `me.command('nome', ...)` che esegue un comando fisso                              |
+| Cambiare carattere o regole di July              | `src/features/ai.ts` | le frasi in `buildSystemPrompt`                                                             |
+| Fargli riconoscere altre domande sul server      | `src/features/ai.ts` | aggiungi parole a `SERVER_WORDS`                                                            |
+| Allegare un dato nuovo, per esempio da Navidrome | `src/features/ai.ts` | una funzione che lo legge, sul modello di `serverStatus`, e un nuovo `if` in `extraDataFor` |
+| Risposte più lunghe o più creative               | `src/features/ai.ts` | `num_predict` e `temperature` in `askModel`                                                 |
+| Ricordare più o meno conversazione               | `src/features/ai.ts` | `MAX_TURNS`                                                                                 |
+| Più o meno ricordi                               | `src/features/memory.ts` | `MAX_FACTS` e `MAX_LENGTH`                                                                  |
+| Altre frasi per "ricorda che"                    | `src/features/memory.ts` | aggiungi la frase a `SAVE_PHRASES`, con lo spazio finale                                    |
+| Aggiungere una persona                           | `src/core/users/`   | in transizione: da `USERS` nel codice alla tabella `users` (vedi sotto)                                                                         |
+| Un nuovo comando admin                           | `src/features/admin.ts` | una riga `me.command('nome', ...)` che esegue un comando fisso                              |
 
 ### Come aggiungere un comando admin
 
-In `features/admin.ts` ogni comando è una riga che esegue un comando di shell fisso e risponde con il risultato. Esempio, i 5 file più grandi sull'SSD:
+In `src/features/admin.ts` ogni comando è una riga che esegue un comando di shell fisso e risponde con il risultato. Esempio, i 5 file più grandi sull'SSD:
 
 ```ts
 // /grandi: i 5 file più grandi sull'SSD (può richiedere qualche secondo)
@@ -683,3 +756,17 @@ docker inspect july-api
 - **Velocità:** su 2 core scrive circa 4–6 token al secondo. Una risposta breve richiede circa 10 secondi; la prima dopo una pausa qualche secondo in più, perché il modello deve caricarsi.
 - **Non sa fare cose.** Non manda promemoria a orario, non cerca file, non riavvia servizi: per queste azioni servono comandi scritti nel codice (vedi [Come aggiungere un comando admin](#come-aggiungere-un-comando-admin)).
 - **Codice:** spiega bene comandi ed errori, ma scrive codice poco affidabile. Per il codice le fonti migliori sono le documentazioni ufficiali di grammY, delle API di Ollama e di Bun.
+
+---
+
+## Problemi noti nel codice
+
+Da sistemare a mano: la riorganizzazione delle cartelle non ha cambiato codice.
+
+- [ ] **Il bot non compila:** `index.ts` importa `upload` da `src/features/upload/upload.ts`, che dopo la riscrittura non esporta più niente con quel nome (`bun run check` lo segnala).
+- [ ] **`ai.ts` e `memory.ts` importano `./users`**, che non esiste più (vedi [Persone e compartimenti](#persone-e-compartimenti)).
+- [ ] **`authenticate.ts` importa `findOwner` e `bot` da `index.ts`** (`"../.."`). È un import circolare (`index.ts` → funzione → `index.ts`), e `findOwner` oggi è commentato. Secondo `docs/ARCHITETTURA.md`, il posto giusto è `src/core/`.
+- [ ] **`upload.ts` usa un nome `mm` mai dichiarato** (`bun run typecheck`).
+- [ ] **`destinations.ts` importa ancora `CreateUser` e `createUser`**, che non usa più da quando `saveUser` è stato tolto.
+- [ ] **`bun run typecheck` ha bisogno di TypeScript**, che non è tra le `devDependencies` (c'è `bun-types`).
+- [ ] **`docs/` contiene codice e un doppione:** `docs/link.ts` (una versione più nuova di `link.ts`, con `./media` e `./topics` che non esistono ancora) e `docs/README copy.md`.

@@ -3,10 +3,10 @@ import { autoRetry } from "@grammyjs/auto-retry";
 import { upload } from "./src/features/upload/upload";
 import { link } from "./src/features/link";
 
-// import { saveUser } from "./src/utils";
+// import { saveUser } from "./src/features/upload/destinations";
 // import { authenticate } from "./src/features/authenticate";
-// import { db } from "./src/db";
-// import { users } from "./src/db/schema/users.schema";
+// import { db } from "./src/core/db";
+// import { users } from "./src/core/db/schema/users.schema";
 // import { eq } from "drizzle-orm";
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
