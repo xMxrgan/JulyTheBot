@@ -7,7 +7,7 @@ import {
   insertUserSchema,
   type CreateUser,
   type User,
-} from "../../db/schema/users.schema";
+} from "../db/schema/users.schema";
 
 import {
   deleteUserByTelegramId,

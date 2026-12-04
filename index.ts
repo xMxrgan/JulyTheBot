@@ -1,11 +1,12 @@
 import { Bot } from "grammy";
-import { upload } from "./src/features/upload";
+import { autoRetry } from "@grammyjs/auto-retry";
+import { upload } from "./src/features/upload/upload";
 import { link } from "./src/features/link";
 
-// import { saveUser } from "./src/utils";
+// import { saveUser } from "./src/features/upload/destinations";
 // import { authenticate } from "./src/features/authenticate";
-// import { db } from "./src/db";
-// import { users } from "./src/db/schema/users.schema";
+// import { db } from "./src/core/db";
+// import { users } from "./src/core/db/schema/users.schema";
 // import { eq } from "drizzle-orm";
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -17,6 +18,16 @@ export const bot = new Bot(token, {
     timeoutSeconds: 3600, // file grandi: lasciamo tempo al download
   },
 });
+
+// When Telegram answers "429 Too Many Requests, retry after N",
+// this plugin waits N seconds and repeats the same API call,
+// instead of throwing an error and losing the file.
+bot.api.config.use(
+  autoRetry({
+    maxRetryAttempts: 5,  // give up after 5 attempts for one call
+    maxDelaySeconds: 60,  // if Telegram asks to wait more than 60s, fail instead of hanging
+  })
+)
 
 // /** L'utente con ruolo "owner", oppure undefined se non esiste ancora. */
 // export async function findOwner() {
@@ -35,8 +46,8 @@ export const bot = new Bot(token, {
 
 // ─── 2. Feature specifiche ───────────────────────────────────────────────
 
-bot.use(link);
 // bot.use(authenticate);
+bot.use(link);
 bot.use(upload);
 
 // ─── 3. Comandi ──────────────────────────────────────────────────────────

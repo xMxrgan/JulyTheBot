@@ -14,5 +14,5 @@
     "types": ["bun-types"]
   },
   "include": ["index.ts", "enums.ts", "src"],
-  "exclude": ["node_modules", "generated", "docs"]
+  "exclude": ["node_modules", "docs"]
 }

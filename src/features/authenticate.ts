@@ -1,6 +1,6 @@
 import { Composer } from "grammy";
 import { findOwner, bot } from "../..";
-import { findUser } from "../methods/users/user.service";
+import { findUser } from "../core/users/user.service";
 
 export const authenticate = new Composer();
 
