@@ -22,7 +22,7 @@ export const MusicExtensions = [
 ];
 export const CinemaExtensions = [".mkv", ".mp4", ".avi", ".m4v"];
 export const FilesExtensions = [".pdf", ".jpg"];
-export const LibraryExtensions = [".mov", ".hevc"];
+export const LibraryExtensions = [".mov", ".hevc",".mp4"];
 export const BookExtensions = [".epub", ".mobi", ".pdf"];
 export const UnivrExtensions = [".mkv"];
 
@@ -46,18 +46,3 @@ export const Directories = [
     label: "🎓 Lessons",
   },
 ] as const;
-
-export const checkAuthorization = (telegramId: bigint) => {
-  return;
-};
-
-export const saveUser = async (ctx: any) => {
-  if (!ctx.from) return;
-  const user: CreateUser = {
-    telegramId: ctx.from.id,
-    username: ctx.from.username,
-    firstName: ctx.from.first_name,
-    lastName: ctx.from.last_name,
-  };
-  if (!user.telegramId) await createUser(user);
-};

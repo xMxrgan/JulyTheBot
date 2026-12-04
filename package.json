@@ -12,6 +12,10 @@
     "zod": "^4.6.7"
   },
   "scripts": {
+"dev": "bun --watch index.ts",
+    "start": "bun index.ts",
+    "check": "bun build ./index.ts --target bun --outfile /tmp/july-check.js",
+    "typecheck": "tsc --noEmit",
     "generate": "drizzle-kit generate --config=src/db/drizzle.config.ts",
     "migrate": "drizzle-kit migrate --config=src/db/drizzle.config.ts"
   },
